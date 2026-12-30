@@ -1,0 +1,59 @@
+name: Profile Preview IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, lober26/deb-profiles]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'ProfilePreview/**'
+      - 'jinsb/ProfileDeb.h'
+      - 'docs/NetHUD-Compact-Lober26.deb'
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /ProfilePreview/
+            /jinsb/ProfileDeb.h
+            /docs/NetHUD-Compact-Lober26.deb
+
+      - name: Compile standalone profile viewer for iPhone
+        run: |
+          set -euo pipefail
+          app=Payload/ProfilePreview.app
+          mkdir -p "$app"
+          xcrun --sdk iphoneos swiftc -parse-as-library -O -target arm64-apple-ios17.0 \
+            -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -import-objc-header jinsb/ProfileDeb.h ProfilePreview/Preview.swift \
+            -o "$app/ProfilePreview"
+          plutil -convert binary1 -o "$app/Info.plist" ProfilePreview/Info.plist
+          cp docs/NetHUD-Compact-Lober26.deb "$app/Example.deb"
+          xcrun lipo -verify_arch arm64 "$app/ProfilePreview"
+          plutil -lint "$app/Info.plist"
+
+      - name: Package and verify IPA without a distribution signature
+        run: |
+          set -euo pipefail
+          zip -qr ProfilePreview-unsigned.ipa Payload
+          unzip -t ProfilePreview-unsigned.ipa
+          shasum -a 256 ProfilePreview-unsigned.ipa > ProfilePreview-unsigned.ipa.sha256
+          cat ProfilePreview-unsigned.ipa.sha256 >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ProfilePreview-unsigned
+          path: |
+            ProfilePreview-unsigned.ipa
+            ProfilePreview-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 14
