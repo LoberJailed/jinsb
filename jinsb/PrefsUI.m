@@ -4,6 +4,8 @@
 #import "Bridge.h"
 #import "Sources.h"
 #import "Script.h"
+#import "ProfileDeb.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 // ---------------- one tweak's settings ----------------
 @interface TweakPrefsViewController () <UITextFieldDelegate>
@@ -77,9 +79,12 @@ static NSString *number_text(double v, double step) { return step >= 1 ? [NSStri
 @end
 
 // ---------------- the list of tweaks ----------------
-// Two sections: the tweaks compiled into the app, and the ones installed from sources (Sources.m). A tweak of the
-// second kind is known by its package identifier; its row shows the package's name and icon.
-@implementation TweaksViewController { NSArray<NSString *> *_names; NSArray<NSDictionary *> *_installed; }
+@interface TweaksViewController () <UIDocumentPickerDelegate>
+@end
+@implementation TweaksViewController {
+    NSArray<NSString *> *_names;
+    NSArray<NSDictionary *> *_installed, *_profiles;
+}
 - (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
 - (void)viewDidLoad {
     [super viewDidLoad]; self.title = T(@"Tweaks");
@@ -88,17 +93,114 @@ static NSString *number_text(double v, double step) { return step >= 1 ? [NSStri
 }
 - (void)reload {
     NSMutableArray *a = [NSMutableArray array]; for (NSDictionary *p in sources_installed()) if (rl_device_fits(p[@"only"])) [a addObject:p];
-    _installed = a; [self.tableView reloadData];
+    _installed = a;
+    NSMutableArray *profiles = [NSMutableArray array];
+    for (NSString *name in _names) {
+        NSDictionary *profile = prefs_profile(name);
+        if (profile) [profiles addObject:profile];
+    }
+    _profiles = profiles;
+    [self.tableView reloadData];
 }
+- (void)pickProfile {
+    UTType *deb = [UTType typeWithFilenameExtension:@"deb" conformingToType:UTTypeData];
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[deb ?: UTTypeData] asCopy:NO];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)message:(NSString *)text {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:T(@"Settings profile") message:text preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:T(@"OK") style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        __block NSData *data = nil;
+        if ([url.pathExtension.lowercaseString isEqualToString:@"deb"]) {
+            NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+            [coordinator coordinateReadingItemAtURL:url options:0 error:NULL byAccessor:^(NSURL *file) {
+                NSFileHandle *handle = [NSFileHandle fileHandleForReadingFromURL:file error:NULL];
+                if (!handle) return;
+                NSMutableData *buffer = [NSMutableData data];
+                NSError *error = nil;
+                while (buffer.length < 65537) {
+                    NSData *chunk = [handle readDataUpToLength:65537-buffer.length error:&error];
+                    if (!chunk.length || error) break;
+                    [buffer appendData:chunk];
+                }
+                [handle closeAndReturnError:NULL];
+                if (!error) data = buffer;
+            }];
+        }
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        ProfileBytes json = NULL;
+        size_t length = profile_json(data.bytes, data.length, &json);
+        NSDictionary *profile = length ? [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:length] options:0 error:NULL] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!data) { [self message:T(@"Could not read the .deb file.")]; return; }
+            if (!prefs_valid_profile(profile) || ![self->_names containsObject:profile[@"tweak"]]) {
+                [self message:T(@"Choose a jinsb settings profile for a built-in tweak on this device. Native tweaks, scripts and compressed packages are unsupported.")]; return;
+            }
+            [self confirmProfile:profile];
+        });
+    });
+}
+- (void)confirmProfile:(NSDictionary *)profile {
+    NSString *name = profile[@"tweak"];
+    BOOL replace = prefs_profile(name) != nil;
+    NSMutableString *details = [NSMutableString stringWithFormat:@"%@ · %@\n", name, profile[@"name"]];
+    for (NSDictionary *r in prefs_schema(name)) {
+        id value = profile[@"values"][r[@"key"]];
+        if (value) [details appendFormat:@"\n%@: %@", T(r[@"title"]), value];
+    }
+    if (replace) [details appendFormat:@"\n\n%@", T(@"This will remove the previous profile for this tweak.")];
+    [details appendFormat:@"\n\n%@", T(@"The new profile starts off.")];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:T(@"Import settings profile?") message:details preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:T(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:replace ? T(@"Replace") : T(@"Import") style:replace ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        prefs_save_profile(name, profile);
+        [self reload];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (NSInteger)profileSection { return _installed.count ? 2 : 1; }
 - (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self reload]; }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return _installed.count ? 2 : 1; }
-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return s ? _installed.count : _names.count; }
-- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s { return _installed.count ? (s ? T(@"From sources") : T(@"Built in")) : nil; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return self.profileSection + 1; }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return s == self.profileSection ? _profiles.count+1 : s ? _installed.count : _names.count; }
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s { return s == self.profileSection ? T(@"Settings profiles") : s ? T(@"From sources") : T(@"Built in"); }
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
+    if (s == self.profileSection) return T(@"Enable the built-in tweak separately. Turn off its profile to restore your settings. Swipe to remove.");
     return s ? T(@"A tweak from a source starts and stops with its switch. Swipe a row to remove it.")
              : T(@"A switch chooses what the next Inject starts; a tweak that is already running stays until this app ends. Settings apply at once.");
 }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    if (ip.section == self.profileSection) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        if (!ip.row) {
+            cell.textLabel.text = T(@"Import .deb profile");
+            cell.textLabel.textColor = self.view.tintColor;
+            cell.imageView.image = [UIImage systemImageNamed:@"square.and.arrow.down"];
+        } else {
+            NSDictionary *profile = _profiles[ip.row-1];
+            cell.textLabel.text = profile[@"name"];
+            cell.detailTextLabel.text = profile[@"tweak"];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            UISwitch *sw = [UISwitch new];
+            sw.on = [profile[@"enabled"] boolValue];
+            __weak typeof(self) weakSelf = self;
+            [sw addAction:[UIAction actionWithHandler:^(UIAction *action) {
+                NSMutableDictionary *updated = [profile mutableCopy];
+                updated[@"enabled"] = @(((UISwitch *)action.sender).on);
+                prefs_save_profile(profile[@"tweak"], updated);
+                [weakSelf reload];
+            }] forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+        }
+        return cell;
+    }
     NSDictionary *package = ip.section ? _installed[ip.row] : nil; NSString *name = package ? package[@"id"] : _names[ip.row]; BOOL settings = prefs_schema(name).count > 0;
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
     cell.textLabel.text = package ? (package[@"name"] ?: name) : name;
@@ -121,13 +223,25 @@ static NSString *number_text(double v, double step) { return step >= 1 ? [NSStri
     return cell;
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
-    [tv deselectRowAtIndexPath:ip animated:YES]; NSString *name = ip.section ? _installed[ip.row][@"id"] : _names[ip.row];
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    if (ip.section == self.profileSection) { if (!ip.row) [self pickProfile]; return; }
+    NSString *name = ip.section ? _installed[ip.row][@"id"] : _names[ip.row];
+    if (!ip.section && [prefs_profile(name)[@"enabled"] boolValue]) {
+        [self message:T(@"Turn off the profile before editing the original settings.")]; return;
+    }
     if (!prefs_schema(name).count) return;
     TweakPrefsViewController *page = [[TweakPrefsViewController alloc] initWithTweak:name]; if (ip.section) page.title = _installed[ip.row][@"name"] ?: name;
     [self.navigationController pushViewController:page animated:YES];
 }
-- (BOOL)tableView:(UITableView *)tv canEditRowAtIndexPath:(NSIndexPath *)ip { return ip.section == 1; }
+- (BOOL)tableView:(UITableView *)tv canEditRowAtIndexPath:(NSIndexPath *)ip { return ip.section == self.profileSection ? ip.row > 0 : ip.section == 1; }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
+    if (ip.section == self.profileSection) {
+        if (!ip.row) return nil;
+        NSString *name = _profiles[ip.row-1][@"tweak"];
+        return [UISwipeActionsConfiguration configurationWithActions:@[[UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:T(@"Remove") handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+            prefs_save_profile(name, nil); done(YES); [self reload];
+        }]]];
+    }
     if (ip.section != 1) return nil; NSString *identifier = _installed[ip.row][@"id"];
     return [UISwipeActionsConfiguration configurationWithActions:@[[UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:T(@"Remove") handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) { sources_uninstall(identifier); done(YES); }]]];
 }

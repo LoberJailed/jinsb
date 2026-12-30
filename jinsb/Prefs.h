@@ -10,6 +10,9 @@ NSArray<NSDictionary *> *prefs_schema(NSString *tweak);
 id   prefs_get(NSString *tweak, NSString *key);
 void prefs_set(NSString *tweak, NSString *key, id value);    // nil = back to the default
 void prefs_reset(NSString *tweak);
+NSDictionary *prefs_profile(NSString *tweak);
+BOOL prefs_valid_profile(NSDictionary *profile);
+void prefs_save_profile(NSString *tweak, NSDictionary *profile);
 
 // for the tweaks (declared again in RLTweak.h)
 id   rl_pref(const char *tweak, const char *key);

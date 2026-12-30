@@ -7,6 +7,7 @@
 #import "Prefs.h"
 #import "Bridge.h"
 #import "Sources.h"
+#import <math.h>
 NSArray<NSString *> *jinsb_cylinder_options(void);     // Cylinder/CylinderDriver.m
 
 static NSDictionary *row(NSString *key, NSString *title, PrefKind kind, id def, NSDictionary *more) {
@@ -60,8 +61,51 @@ NSArray<NSDictionary *> *prefs_schema(NSString *tweak) { return !tweak ? nil : S
 static NSString *store_key(NSString *tweak, NSString *key) { return [NSString stringWithFormat:@"pref.%@.%@", tweak, key]; }
 static NSDictionary *find(NSString *tweak, NSString *key) { for (NSDictionary *r in prefs_schema(tweak)) if ([r[@"key"] isEqualToString:key]) return r; return nil; }
 
+BOOL prefs_valid_profile(NSDictionary *profile) {
+    if (![profile isKindOfClass:NSDictionary.class] || profile.count != 3) return NO;
+    NSString *name = profile[@"name"], *tweak = profile[@"tweak"];
+    NSDictionary *values = profile[@"values"];
+    if (![name isKindOfClass:NSString.class] || name.length > 64 ||
+        ![name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
+        [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
+        ![tweak isKindOfClass:NSString.class] || !Schema()[tweak] ||
+        ![values isKindOfClass:NSDictionary.class] || !values.count) return NO;
+    for (NSString *key in values) {
+        NSDictionary *r = find(tweak, key);
+        if (!r || !key.length) return NO;
+        id v = values[key];
+        switch ([r[@"kind"] integerValue]) {
+            case PrefSwitch:
+                if (![v isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)v) != CFBooleanGetTypeID()) return NO;
+                break;
+            case PrefSlider: {
+                if (![v isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)v) == CFBooleanGetTypeID()) return NO;
+                double x = [v doubleValue], lo = [r[@"min"] doubleValue];
+                double steps = (x-lo)/[r[@"step"] doubleValue];
+                if (!isfinite(x) || x < lo || x > [r[@"max"] doubleValue] || fabs(steps-round(steps)) > 1e-7) return NO;
+                break;
+            }
+            case PrefChoice:
+                if (![v isKindOfClass:NSString.class] || ![r[@"options"] containsObject:v]) return NO;
+                break;
+            case PrefText:
+                if (![v isKindOfClass:NSString.class] || [v length] > 64 ||
+                    [v rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return NO;
+                break;
+            default: return NO;
+        }
+    }
+    return YES;
+}
+
+NSDictionary *prefs_profile(NSString *tweak) {
+    return [NSUserDefaults.standardUserDefaults dictionaryForKey:[@"profile.v1." stringByAppendingString:tweak]];
+}
+
 id prefs_get(NSString *tweak, NSString *key) {
     if (!tweak || !key) return nil;
+    NSDictionary *profile = prefs_profile(tweak);
+    if ([profile[@"enabled"] boolValue] && profile[@"values"][key]) return profile[@"values"][key];
     return [NSUserDefaults.standardUserDefaults objectForKey:store_key(tweak, key)] ?: find(tweak, key)[@"default"];
 }
 
@@ -83,6 +127,13 @@ static void notify(NSString *tweak) {
         NSArray *handlers; @synchronized (gHandlers) { handlers = [gHandlers[tweak] copy]; }
         for (void (^h)(void) in handlers) { @try { h(); } @catch (id e) { rl_log(@"[PREFS] exception in %@'s handler: %@", tweak, e); } }
     });
+}
+void prefs_save_profile(NSString *tweak, NSDictionary *profile) {
+    NSString *key = [@"profile.v1." stringByAppendingString:tweak];
+    BOOL wasEnabled = [prefs_profile(tweak)[@"enabled"] boolValue];
+    if (profile) [NSUserDefaults.standardUserDefaults setObject:profile forKey:key];
+    else [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
+    if (wasEnabled || [profile[@"enabled"] boolValue]) notify(tweak);
 }
 void prefs_set(NSString *tweak, NSString *key, id value) {
     if (!tweak || !key) return;
